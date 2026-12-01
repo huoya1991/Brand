@@ -65,7 +65,25 @@
 4. 打 Tag：`git tag -a v0.1.0 -m "release v0.1.0"`（仅发布负责人可执行）。
 5. 发布后执行健康检查与核心业务冒烟测试，记录结果。
 
-## 7. 常用命令
+## 7. 本地启动与密钥注入
+
+数据库口令与 JWT 密钥不在仓库中保存，必须通过环境变量或被忽略的本地配置文件注入。
+
+```powershell
+# 方式一：环境变量（推荐，适合命令行/CI）
+$env:DB_PASSWORD = "本地数据库口令"
+$env:JWT_SECRET   = "不少于32字节的本地JWT密钥"
+mvn spring-boot:run
+
+# 方式二：本地 profile（适合 IDE）
+# 复制 application-local.yml.example 为 application-local.yml 并填写，启动时激活 local
+mvn spring-boot:run -Dspring-boot.run.profiles=local
+```
+
+- `application-local.yml` 已被 `.gitignore` 排除，禁止提交。
+- 缺少 `DB_PASSWORD` 或 `JWT_SECRET` 时应用会启动失败，属于预期行为。
+
+## 8. 常用命令
 
 ```powershell
 # 查看提交历史
