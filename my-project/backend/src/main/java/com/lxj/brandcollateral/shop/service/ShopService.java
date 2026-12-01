@@ -333,8 +333,7 @@ public class ShopService {
                 .filter(m -> request.getStoreNo().equals(str(v(m, "storeNo"))))
                 .map(m -> str(v(m, "storeName"))).findFirst().orElse("");
         String orderName = compact + "-" + request.getStoreNo() + "-" + storeName + "-店铺订购";
-        long seq = ordersMapper.selectCount(Wrappers.<Orders>lambdaQuery()
-                .likeRight(Orders::getOrderNo, ymd)) + 19;
+        long seq = Math.max(19, ordersMapper.selectMaxSeqOfDay(ymd)) + 1;
         String orderNo = ymd + "-" + String.format("%04d", seq);
 
         Orders order = new Orders();
