@@ -1,7 +1,28 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { fetchOrderDetail, fetchOrderFilterOptions, fetchOrders, type OrderDetail, type OrderRow } from '@/api/orders'
+import {
+  acceptOrder,
+  afterSaleShip,
+  deleteOrder,
+  fetchOrderDetail,
+  fetchOrderFilterOptions,
+  fetchOrderLogistics,
+  fetchOrderProgress,
+  fetchOrders,
+  finishProduction,
+  produceOrder,
+  rejectOrder,
+  shipOrder,
+  signOrder,
+  updateOrder,
+  uploadReceipt,
+  uploadReceiptFile,
+  type OrderDetail,
+  type OrderLogistics,
+  type OrderProgress,
+  type OrderRow
+} from '@/api/orders'
 import {
   FRANCHISE_TYPES,
   ORDER_KINDS,
@@ -73,6 +94,299 @@ const highlightId = ref<number | null>(null)
 
 const detail = ref<OrderDetail | null>(null)
 const detailLoading = ref(false)
+
+// ---------- 履约操作 ----------
+const RECON_STATUSES = [
+  'PENDING_SUPPLIER_RECON',
+  'PENDING_SUPPLIER_HANDLE',
+  'PENDING_DESIGN_RECON',
+  'PENDING_MEDIA_RECON',
+  'PENDING_INVOICE',
+  'PENDING_PUSH_FIN'
+]
+const notice = ref('')
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
+const actionBusy = ref(false)
+
+interface ConfirmState {
+  title: string
+  message: string
+  danger?: boolean
+  action: () => Promise<void>
+}
+const confirmState = ref<ConfirmState | null>(null)
+
+const SF_TYPES = ['顺丰特快', '顺丰标快', '顺丰卡航', '顺丰卡航(D类)', '陆运包裹', '顺丰即日', '同城半日', '限时寄递', '跨城急件']
+const shipTab = ref<'express' | 'merge'>('express')
+
+const editRow = ref<OrderRow | null>(null)
+const editForm = reactive({ reqName: '', arriveDate: '', remark: '' })
+
+const shipRow = ref<OrderRow | null>(null)
+const shipScene = ref<'ship' | 'afterSale'>('ship')
+const shipForm = reactive({
+  shipMode: 'express',
+  sfType: '顺丰特快',
+  trackingNo: '',
+  pickupTime: '',
+  remark: ''
+})
+
+const signRow = ref<OrderRow | null>(null)
+const signChoice = ref<'pass' | 'reject'>('pass')
+const rejectReason = ref('')
+
+const receiptRow = ref<OrderRow | null>(null)
+const receiptFile = ref<File | null>(null)
+
+const logisticsRow = ref<OrderRow | null>(null)
+const logisticsList = ref<OrderLogistics[]>([])
+const logisticsLoading = ref(false)
+
+const progressRow = ref<OrderRow | null>(null)
+const progressList = ref<OrderProgress[]>([])
+const progressLoading = ref(false)
+
+function showNotice(text: string) {
+  notice.value = text
+  if (noticeTimer) {
+    clearTimeout(noticeTimer)
+  }
+  noticeTimer = setTimeout(() => {
+    notice.value = ''
+  }, 3200)
+}
+
+function isReconPhase(status: string) {
+  return RECON_STATUSES.includes(status)
+}
+
+const mergeCandidates = computed(() =>
+  rows.value.filter(item => item.status === 'SHIPPED' && item.id !== shipRow.value?.id)
+)
+
+function notReady(name: string) {
+  showNotice(`${name}将随对账与单据模块上线，当前版本暂未开放`)
+}
+
+function askConfirm(title: string, message: string, action: () => Promise<void>, danger = false) {
+  confirmState.value = { title, message, danger, action }
+}
+
+async function confirmOk() {
+  const current = confirmState.value
+  if (!current) {
+    return
+  }
+  confirmState.value = null
+  await current.action()
+}
+
+async function runAction(row: OrderRow, action: 'accept' | 'produce' | 'productionComplete') {
+  const labels = { accept: '接单', produce: '开始生产', productionComplete: '完成生产' }
+  askConfirm(`确认${labels[action]}`, `是否确认${labels[action]}该订单？`, async () => {
+    actionBusy.value = true
+    try {
+      if (action === 'accept') await acceptOrder(row.id)
+      if (action === 'produce') await produceOrder(row.id)
+      if (action === 'productionComplete') await finishProduction(row.id)
+      showNotice(`${labels[action]}成功`)
+      await load()
+    } catch (e) {
+      showNotice(e instanceof Error ? e.message : `${labels[action]}失败`)
+    } finally {
+      actionBusy.value = false
+    }
+  })
+}
+
+async function removeOrder(row: OrderRow) {
+  askConfirm('删除订单', `删除后无法恢复，是否确认删除订单「${row.orderName}」？`, async () => {
+    actionBusy.value = true
+    try {
+      await deleteOrder(row.id)
+      showNotice('订单已删除')
+      await load()
+    } catch (e) {
+      showNotice(e instanceof Error ? e.message : '删除失败')
+    } finally {
+      actionBusy.value = false
+    }
+  }, true)
+}
+
+function openSign(row: OrderRow) {
+  signChoice.value = 'pass'
+  rejectReason.value = ''
+  signRow.value = row
+}
+
+async function submitSign() {
+  if (!signRow.value) {
+    return
+  }
+  if (signChoice.value === 'reject' && !rejectReason.value.trim()) {
+    showNotice('请填写驳回原因')
+    return
+  }
+  actionBusy.value = true
+  try {
+    if (signChoice.value === 'pass') {
+      await signOrder(signRow.value.id)
+      showNotice('签收通过，等待上传签收单')
+    } else {
+      await rejectOrder(signRow.value.id, rejectReason.value.trim())
+      showNotice('已驳回，订单进入待售后确认')
+    }
+    signRow.value = null
+    await load()
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '签收操作失败')
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+async function openEdit(row: OrderRow) {
+  editForm.reqName = row.reqName ?? ''
+  editForm.arriveDate = row.arriveDate ?? ''
+  editForm.remark = ''
+  editRow.value = row
+  try {
+    const data = await fetchOrderDetail(row.id)
+    editForm.reqName = data.reqName ?? ''
+    editForm.arriveDate = data.arriveDate ?? ''
+    editForm.remark = data.remark ?? ''
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '订单信息加载失败')
+  }
+}
+
+async function submitEdit() {
+  if (!editRow.value) {
+    return
+  }
+  actionBusy.value = true
+  try {
+    await updateOrder(editRow.value.id, {
+      reqName: editForm.reqName.trim() || null,
+      arriveDate: editForm.arriveDate || null,
+      remark: editForm.remark.trim() || null
+    })
+    editRow.value = null
+    showNotice('订单已更新')
+    await load()
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '保存失败')
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+function openShip(row: OrderRow, scene: 'ship' | 'afterSale') {
+  shipScene.value = scene
+  shipTab.value = 'express'
+  shipForm.shipMode = 'express'
+  shipForm.sfType = '顺丰特快'
+  shipForm.trackingNo = ''
+  shipForm.pickupTime = ''
+  shipForm.remark = ''
+  shipRow.value = row
+}
+
+async function submitShip() {
+  if (!shipRow.value) {
+    return
+  }
+  const payload = {
+    shipMode: shipForm.shipMode as 'self' | 'express',
+    expressCompany: shipForm.shipMode === 'express'
+      ? `顺丰速运 · ${shipForm.sfType}`
+      : null,
+    trackingNo: shipForm.trackingNo.trim() || null,
+    pickupTime: shipForm.pickupTime || null,
+    remark: shipForm.remark.trim() || null
+  }
+  actionBusy.value = true
+  try {
+    if (shipScene.value === 'ship') {
+      await shipOrder(shipRow.value.id, payload)
+      showNotice('发货成功')
+    } else {
+      await afterSaleShip(shipRow.value.id, payload)
+      showNotice('售后补发已登记')
+    }
+    shipRow.value = null
+    await load()
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '操作失败')
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+function openReceipt(row: OrderRow) {
+  receiptFile.value = null
+  receiptRow.value = row
+}
+
+function onReceiptFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  receiptFile.value = input.files?.[0] ?? null
+}
+
+async function submitReceipt() {
+  if (!receiptRow.value || !receiptFile.value) {
+    showNotice('请选择签收单文件')
+    return
+  }
+  actionBusy.value = true
+  try {
+    const uploaded = await uploadReceiptFile(receiptFile.value)
+    await uploadReceipt(receiptRow.value.id, uploaded.objectKey, uploaded.fileName || receiptFile.value.name)
+    receiptRow.value = null
+    showNotice('签收单已上传，订单进入对账环节')
+    await load()
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '签收单上传失败')
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+async function openLogistics(row: OrderRow) {
+  logisticsRow.value = row
+  logisticsList.value = []
+  logisticsLoading.value = true
+  try {
+    logisticsList.value = await fetchOrderLogistics(row.id)
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '物流信息加载失败')
+  } finally {
+    logisticsLoading.value = false
+  }
+}
+
+async function openProgress(row: OrderRow) {
+  progressRow.value = row
+  progressList.value = []
+  progressLoading.value = true
+  try {
+    progressList.value = await fetchOrderProgress(row.id)
+  } catch (e) {
+    showNotice(e instanceof Error ? e.message : '订单进度加载失败')
+  } finally {
+    progressLoading.value = false
+  }
+}
+
+function goRating() {
+  router.push('/rating')
+}
+
+function shipModeLabel(mode: string) {
+  return mode === 'self' ? '自配送' : '快递配送'
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / size.value)))
 const activeFilters = computed(() => {
@@ -264,6 +578,7 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
     </div>
 
     <div v-if="error" class="form-error">{{ error }}</div>
+    <div v-if="notice" class="notice-bar">{{ notice }}</div>
 
     <section class="card filter-card">
       <div class="filter-grid">
@@ -424,8 +739,107 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
                   <div class="strong">{{ row.reqStoreName || row.storeName || '-' }}</div>
                   <div class="meta">{{ row.reqName || '-' }}</div>
                 </td>
-                <td class="right nowrap">
+                <td class="right ops-cell">
                   <button class="btn btn-sm btn-ghost" type="button" @click="openDetail(row.id)">详情</button>
+                  <button class="btn btn-sm btn-ghost" type="button" @click="openProgress(row)">进度</button>
+                  <template v-if="['PENDING_ACCEPT', 'ACCEPTED'].includes(row.status)">
+                    <button
+                      v-if="auth.hasPerm('order:edit')"
+                      class="btn btn-sm btn-ghost"
+                      type="button"
+                      @click="openEdit(row)"
+                    >
+                      编辑
+                    </button>
+                    <button
+                      v-if="auth.hasPerm('order:delete')"
+                      class="btn btn-sm btn-danger"
+                      type="button"
+                      @click="removeOrder(row)"
+                    >
+                      删除
+                    </button>
+                  </template>
+                  <button
+                    v-if="row.status === 'PENDING_ACCEPT' && auth.hasPerm('order:accept')"
+                    class="btn btn-sm btn-primary"
+                    type="button"
+                    :disabled="actionBusy"
+                    @click="runAction(row, 'accept')"
+                  >
+                    接单
+                  </button>
+                  <button
+                    v-if="row.status === 'ACCEPTED' && auth.hasPerm('order:produce')"
+                    class="btn btn-sm btn-primary"
+                    type="button"
+                    :disabled="actionBusy"
+                    @click="runAction(row, 'produce')"
+                  >
+                    生产
+                  </button>
+                  <button
+                    v-if="row.status === 'PRODUCING' && auth.hasPerm('order:produce')"
+                    class="btn btn-sm btn-primary"
+                    type="button"
+                    :disabled="actionBusy"
+                    @click="runAction(row, 'productionComplete')"
+                  >
+                    完成生产
+                  </button>
+                  <button
+                    v-if="row.status === 'PENDING_SHIP' && auth.hasPerm('order:ship')"
+                    class="btn btn-sm btn-primary"
+                    type="button"
+                    @click="openShip(row, 'ship')"
+                  >
+                    去发货
+                  </button>
+                  <template v-if="['SHIPPED', 'PENDING_SIGN'].includes(row.status)">
+                    <button class="btn btn-sm btn-ghost" type="button" @click="openLogistics(row)">查看物流</button>
+                    <button
+                      v-if="auth.hasPerm('order:sign')"
+                      class="btn btn-sm btn-primary"
+                      type="button"
+                      :disabled="actionBusy"
+                      @click="openSign(row)"
+                    >
+                      签收
+                    </button>
+                  </template>
+                  <button
+                    v-if="row.status === 'PENDING_SIGN_RECEIPT' && auth.hasPerm('order:upload-receipt')"
+                    class="btn btn-sm btn-primary"
+                    type="button"
+                    @click="openReceipt(row)"
+                  >
+                    上传签收单
+                  </button>
+                  <template v-if="['PENDING_AFTER_CONFIRM', 'PENDING_AFTER_HANDLE'].includes(row.status)">
+                    <button class="btn btn-sm btn-ghost" type="button" @click="openLogistics(row)">查看物流</button>
+                    <button
+                      v-if="auth.hasPerm('order:add-logistics')"
+                      class="btn btn-sm btn-soft"
+                      type="button"
+                      @click="openShip(row, 'afterSale')"
+                    >
+                      售后处理
+                    </button>
+                  </template>
+                  <template v-if="isReconPhase(row.status)">
+                    <button class="btn btn-sm btn-ghost" type="button" @click="notReady('箱唛')">箱唛</button>
+                    <button class="btn btn-sm btn-ghost" type="button" @click="notReady('装箱单')">装箱单</button>
+                    <button class="btn btn-sm btn-soft" type="button" @click="notReady('对账单')">对账单</button>
+                    <button class="btn btn-sm btn-ghost" type="button" @click="openLogistics(row)">查看物流</button>
+                  </template>
+                  <button
+                    v-if="(row.status === 'COMPLETED' || isReconPhase(row.status)) && auth.hasPerm('rating:view')"
+                    class="btn btn-sm btn-soft"
+                    type="button"
+                    @click="goRating()"
+                  >
+                    评价供应商
+                  </button>
                 </td>
               </tr>
             </tbody>
@@ -558,6 +972,351 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
 
         <div class="drawer-foot">
           <button class="btn btn-ghost" type="button" @click="closeDetail">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 编辑订单（接单前） -->
+    <div v-if="editRow" class="mask" @click.self="editRow = null">
+      <div class="drawer narrow">
+        <div class="drawer-head">
+          <div>
+            <h3>编辑订单</h3>
+            <div class="desc">{{ editRow.orderNo }} · {{ editRow.orderName }}</div>
+          </div>
+          <button class="drawer-close" type="button" @click="editRow = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="dcard">
+            <div class="dcard-head">
+              <h4>订单信息</h4>
+              <p>订单号、收货门店与下单人不可修改</p>
+            </div>
+            <div class="dcard-body">
+              <div class="info-grid">
+                <div class="info-item"><label>订单号</label><b>{{ editRow.orderNo }}</b></div>
+                <div class="info-item"><label>收货门店</label><b>{{ editRow.storeName || '-' }}</b></div>
+                <div class="info-item"><label>下单人</label><b>{{ editRow.ordererName || '-' }}</b></div>
+                <div class="info-item"><label>订单状态</label><b>{{ labelOf(ORDER_STATUS, editRow.status) }}</b></div>
+              </div>
+            </div>
+          </div>
+          <div class="dcard">
+            <div class="dcard-head">
+              <h4>可修改信息</h4>
+              <p>接单前可调整需求人、要求到店时间与备注</p>
+            </div>
+            <div class="dcard-body">
+              <div class="dgrid">
+                <label class="dfield">
+                  <span>需求人</span>
+                  <input v-model="editForm.reqName" class="filter-input" maxlength="64" placeholder="请输入需求人姓名" />
+                </label>
+                <label class="dfield">
+                  <span>要求到店时间</span>
+                  <input v-model="editForm.arriveDate" type="date" class="filter-input" />
+                </label>
+              </div>
+              <label class="dfield">
+                <span>订单备注</span>
+                <textarea v-model="editForm.remark" class="filter-input area" maxlength="500" placeholder="请输入备注" />
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="drawer-foot">
+          <button class="btn btn-ghost" type="button" @click="editRow = null">取消</button>
+          <button class="btn btn-primary" type="button" :disabled="actionBusy" @click="submitEdit">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 去发货 / 售后处理 -->
+    <div v-if="shipRow" class="mask" @click.self="shipRow = null">
+      <div class="drawer narrow">
+        <div class="drawer-head">
+          <div>
+            <h3>{{ shipScene === 'ship' ? '去发货' : '售后处理' }}</h3>
+            <div class="desc">{{ shipRow.orderNo }} · {{ shipRow.orderName }}</div>
+          </div>
+          <button class="drawer-close" type="button" @click="shipRow = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="ship-tabs">
+            <div class="ship-tab" :class="{ active: shipTab === 'express' }" @click="shipTab = 'express'">
+              <b>① 物流发货</b>
+              <span>选择物流方式，预约上门取件时间</span>
+            </div>
+            <div class="ship-tab" :class="{ active: shipTab === 'merge' }" @click="shipTab = 'merge'">
+              <b>② 合并物流</b>
+              <span>与已发货未取件订单合并配送</span>
+            </div>
+          </div>
+          <div v-if="shipTab === 'express'" class="dcard">
+            <div class="dcard-head">
+              <h4>物流发货</h4>
+              <p>选择物流方式并预约上门取件时间，承运商将按预约时间上门揽收</p>
+            </div>
+            <div class="dcard-body">
+              <div class="dgrid">
+                <label class="dfield">
+                  <span>物流方式</span>
+                  <select v-model="shipForm.shipMode" class="filter-input">
+                    <option value="express">顺丰速运</option>
+                    <option value="self">自配送</option>
+                  </select>
+                </label>
+                <label v-if="shipForm.shipMode === 'express'" class="dfield">
+                  <span>顺丰产品类型</span>
+                  <select v-model="shipForm.sfType" class="filter-input">
+                    <option v-for="item in SF_TYPES" :key="item" :value="item">{{ item }}</option>
+                  </select>
+                </label>
+              </div>
+              <label v-if="shipForm.shipMode === 'express'" class="dfield">
+                <span>运单号（选填，系统自动生成）</span>
+                <input v-model="shipForm.trackingNo" class="filter-input" maxlength="64" placeholder="不填写时由系统生成" />
+              </label>
+              <label class="dfield">
+                <span>{{ shipForm.shipMode === 'self' ? '配送时间' : '上门取件时间' }}</span>
+                <input v-model="shipForm.pickupTime" type="datetime-local" step="1" class="filter-input" />
+              </label>
+              <label class="dfield">
+                <span>物流备注</span>
+                <input v-model="shipForm.remark" class="filter-input" maxlength="255" placeholder="选填" />
+              </label>
+            </div>
+          </div>
+          <div v-else class="dcard">
+            <div class="dcard-head">
+              <h4>合并物流</h4>
+              <p>与「已发货未取件」订单合并配送，到店时间仅供参考</p>
+            </div>
+            <div class="dcard-body">
+              <div v-if="mergeCandidates.length === 0" class="empty">暂无可合并的「已发货未取件」订单</div>
+              <div v-for="item in mergeCandidates" :key="item.id" class="merge-row">
+                <div class="merge-info">
+                  <b>{{ item.orderName }}</b>
+                  <span>{{ item.orderNo }} · {{ item.storeName || '-' }} · 到店 {{ item.arriveDate || '—' }}</span>
+                </div>
+                <button class="btn btn-sm btn-primary" type="button" @click="notReady('合并物流')">合并发货</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="drawer-foot">
+          <button class="btn btn-ghost" type="button" @click="shipRow = null">取消</button>
+          <button
+            v-if="shipTab === 'express'"
+            class="btn btn-primary"
+            type="button"
+            :disabled="actionBusy"
+            @click="submitShip"
+          >
+            {{ shipScene === 'ship' ? '确认发货' : '确认补发' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 订单签收 -->
+    <div v-if="signRow" class="mask" @click.self="signRow = null">
+      <div class="drawer narrow">
+        <div class="drawer-head">
+          <div>
+            <h3>订单签收</h3>
+            <div class="desc">{{ signRow.orderNo }} · {{ signRow.orderName }}</div>
+          </div>
+          <button class="drawer-close" type="button" @click="signRow = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="dcard">
+            <div class="dcard-head">
+              <h4>签收信息</h4>
+              <span class="st" :class="statusTone(signRow.status)">{{ labelOf(ORDER_STATUS, signRow.status) }}</span>
+            </div>
+            <div class="dcard-body">
+              <div class="info-grid">
+                <div class="info-item"><label>订单号</label><b>{{ signRow.orderNo }}</b></div>
+                <div class="info-item"><label>收货门店</label><b>{{ signRow.storeName || '-' }}</b></div>
+                <div class="info-item"><label>要求到店时间</label><b>{{ signRow.arriveDate || '—' }}</b></div>
+                <div class="info-item"><label>下单人</label><b>{{ signRow.ordererName || '-' }}</b></div>
+                <div class="info-item"><label>物料数量</label><b>{{ signRow.totalQty }} 件</b></div>
+                <div class="info-item"><label>订单类型</label><b>{{ labelOf(ORDER_KINDS, signRow.orderKind) }}</b></div>
+              </div>
+            </div>
+          </div>
+          <div class="dcard">
+            <div class="dcard-head">
+              <h4>签收结果</h4>
+              <p>验收无误请选择「通过」；物料存在破损 / 缺件 / 错发等问题请选择「驳回」并填写原因</p>
+            </div>
+            <div class="dcard-body">
+              <div class="sign-opts">
+                <div class="sign-opt" :class="{ active: signChoice === 'pass' }" @click="signChoice = 'pass'">
+                  <b>通过</b>
+                  <span>物料验收无误，签收通过后进入「待上传签收单」环节</span>
+                </div>
+                <div class="sign-opt danger" :class="{ active: signChoice === 'reject' }" @click="signChoice = 'reject'">
+                  <b>驳回</b>
+                  <span>驳回后订单进入「待售后确认」，由供应商处理后重新发货</span>
+                </div>
+              </div>
+              <label v-if="signChoice === 'reject'" class="dfield">
+                <span>驳回原因 <i class="req">*</i></span>
+                <textarea
+                  v-model="rejectReason"
+                  class="filter-input area"
+                  maxlength="255"
+                  placeholder="如：到货 4 张橱窗贴破损，与实物不符，申请补发"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="drawer-foot">
+          <button class="btn btn-ghost" type="button" @click="signRow = null">取消</button>
+          <button
+            class="btn"
+            :class="signChoice === 'pass' ? 'btn-primary' : 'btn-danger'"
+            type="button"
+            :disabled="actionBusy"
+            @click="submitSign"
+          >
+            {{ signChoice === 'pass' ? '确认签收（通过）' : '确认驳回' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 上传签收单 -->
+    <div v-if="receiptRow" class="mask" @click.self="receiptRow = null">
+      <div class="drawer narrow">
+        <div class="drawer-head">
+          <div>
+            <h3>上传签收单</h3>
+            <div class="desc">{{ receiptRow.orderNo }} · {{ receiptRow.orderName }}</div>
+          </div>
+          <button class="drawer-close" type="button" @click="receiptRow = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="dcard">
+            <div class="dcard-head">
+              <h4>签收信息</h4>
+              <span class="st" :class="statusTone(receiptRow.status)">{{ labelOf(ORDER_STATUS, receiptRow.status) }}</span>
+            </div>
+            <div class="dcard-body">
+              <div class="info-grid">
+                <div class="info-item"><label>订单号</label><b>{{ receiptRow.orderNo }}</b></div>
+                <div class="info-item"><label>收货门店</label><b>{{ receiptRow.storeName || '-' }}</b></div>
+                <div class="info-item"><label>下单人</label><b>{{ receiptRow.ordererName || '-' }}</b></div>
+                <div class="info-item"><label>要求到店时间</label><b>{{ receiptRow.arriveDate || '—' }}</b></div>
+              </div>
+            </div>
+          </div>
+          <div class="dcard">
+            <div class="dcard-head">
+              <h4>签收单上传</h4>
+              <p>支持 JPG / PNG / PDF，上传后订单进入「待供应商对账」</p>
+            </div>
+            <div class="dcard-body">
+              <label class="upload-box">
+                <input type="file" class="hidden-file" accept="image/*,.pdf" @change="onReceiptFileChange" />
+                <span v-if="!receiptFile">点击上传签收单文件</span>
+                <span v-else class="file-chip">{{ receiptFile.name }}</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="drawer-foot">
+          <button class="btn btn-ghost" type="button" @click="receiptRow = null">取消</button>
+          <button class="btn btn-primary" type="button" :disabled="actionBusy" @click="submitReceipt">确认上传</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 操作确认 -->
+    <div v-if="confirmState" class="modal-mask" @click.self="confirmState = null">
+      <div class="cmodal">
+        <div class="cmodal-head">
+          <h3>{{ confirmState.title }}</h3>
+          <p>{{ confirmState.message }}</p>
+        </div>
+        <div class="cmodal-foot">
+          <button class="btn btn-ghost" type="button" @click="confirmState = null">取消</button>
+          <button
+            class="btn"
+            :class="confirmState.danger ? 'btn-danger' : 'btn-primary'"
+            type="button"
+            :disabled="actionBusy"
+            @click="confirmOk"
+          >
+            确认
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 物流信息 -->
+    <div v-if="logisticsRow" class="mask" @click.self="logisticsRow = null">
+      <div class="drawer narrow">
+        <div class="drawer-head">
+          <div>
+            <h3>物流信息</h3>
+            <div class="desc">{{ logisticsRow.orderNo }} · {{ logisticsRow.storeName || '-' }}</div>
+          </div>
+          <button class="drawer-close" type="button" @click="logisticsRow = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div v-if="logisticsLoading" class="empty">加载中...</div>
+          <div v-else-if="logisticsList.length === 0" class="empty">暂无物流记录</div>
+          <div v-for="item in logisticsList" :key="item.id" class="lg-card">
+            <div class="lg-head">
+              <span class="st st-ship">{{ shipModeLabel(item.shipMode) }}</span>
+              <span class="meta">{{ dateTime(item.createdAt) }}</span>
+            </div>
+            <div class="lg-line">
+              {{ item.shipMode === 'express' ? `${item.expressCompany || '-'} · ${item.trackingNo || '-'}` : '自配送' }}
+            </div>
+            <div v-if="item.pickupTime" class="meta">取件/配送时间：{{ dateTime(item.pickupTime) }}</div>
+            <ul class="trace-list">
+              <li v-for="(trace, index) in item.traces" :key="index">
+                <span class="meta">{{ dateTime(trace.traceTime) }}</span>
+                <span>{{ trace.content }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 订单进度 -->
+    <div v-if="progressRow" class="mask" @click.self="progressRow = null">
+      <div class="drawer narrow">
+        <div class="drawer-head">
+          <div>
+            <h3>订单进度</h3>
+            <div class="desc">{{ progressRow.orderNo }} · {{ progressRow.orderName }}</div>
+          </div>
+          <button class="drawer-close" type="button" @click="progressRow = null">×</button>
+        </div>
+        <div class="drawer-body">
+          <div v-if="progressLoading" class="empty">加载中...</div>
+          <div v-else-if="progressList.length === 0" class="empty">暂无进度记录</div>
+          <div v-for="(item, index) in progressList" :key="index" class="progress-item">
+            <span class="pg-dot" />
+            <div class="pg-body">
+              <div class="pg-title">
+                {{ item.action || '状态变更' }}
+                <span class="meta">{{ dateTime(item.createdAt) }}</span>
+              </div>
+              <div class="meta">
+                {{ labelOf(ORDER_STATUS, item.fromStatus) }} → {{ labelOf(ORDER_STATUS, item.toStatus) }}
+                <template v-if="item.operatorName"> · 操作人 {{ item.operatorName }}</template>
+              </div>
+              <div v-if="item.remark" class="meta">备注：{{ item.remark }}</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1052,5 +1811,303 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocumentClick))
 .pic-th .p {
   color: var(--brand);
   font-size: 10px;
+}
+
+/* 操作列 */
+.ops-cell {
+  min-width: 220px;
+  white-space: nowrap;
+}
+
+.ops-cell .btn + .btn {
+  margin-left: 4px;
+}
+
+.notice-bar {
+  margin-bottom: 12px;
+  padding: 9px 14px;
+  border: 1px solid var(--brand-mid);
+  border-radius: var(--r-m);
+  background: var(--brand-pale2);
+  color: var(--brand);
+  font-size: 12px;
+}
+
+/* 操作确认弹窗 */
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 230;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(20, 35, 27, 0.42);
+}
+
+.cmodal {
+  width: 400px;
+  max-width: 92vw;
+  padding: 20px 22px 16px;
+  border-radius: var(--r-l);
+  background: #fff;
+  box-shadow: 0 24px 60px -20px rgba(20, 84, 58, 0.4);
+}
+
+.cmodal-head h3 {
+  margin: 0 0 6px;
+  font-size: 14.5px;
+  color: var(--t2);
+}
+
+.cmodal-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.cmodal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+/* 抽屉内容卡片 */
+.dcard {
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  background: #fff;
+  overflow: hidden;
+}
+
+.dcard-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.dcard-head h4 {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--t2);
+}
+
+.dcard-head p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.dcard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.dgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dfield {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dfield > span {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.dfield .req {
+  color: var(--danger);
+  font-style: normal;
+}
+
+.filter-input.area {
+  min-height: 68px;
+  padding: 8px 10px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+/* 发货方式切换与签收选项 */
+.ship-tabs,
+.sign-opts {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.ship-tab,
+.sign-opt {
+  flex: 1;
+  padding: 11px 13px;
+  border: 2px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.ship-tab.active,
+.sign-opt.active {
+  border-color: var(--brand);
+  background: var(--brand-pale2);
+}
+
+.ship-tab b,
+.sign-opt b {
+  display: block;
+  color: var(--t2);
+  font-size: 12.5px;
+}
+
+.ship-tab span,
+.sign-opt span {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.sign-opt.danger.active {
+  border-color: var(--danger);
+  background: #fdf2f2;
+}
+
+.merge-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px dashed var(--line);
+}
+
+.merge-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.merge-info b {
+  color: var(--t2);
+  font-size: 12px;
+}
+
+.merge-info span {
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+/* 签收单上传 */
+.hidden-file {
+  display: none;
+}
+
+.upload-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 96px;
+  border: 1px dashed var(--brand-mid);
+  border-radius: var(--r-m);
+  background: var(--brand-pale2);
+  color: var(--brand);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.file-chip {
+  padding: 5px 10px;
+  border-radius: var(--r-s);
+  background: #fff;
+  color: var(--t2);
+  font-size: 11.5px;
+}
+
+/* 物流与进度抽屉 */
+.drawer.narrow {
+  width: 520px;
+}
+
+.lg-card {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  background: #fff;
+}
+
+.lg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.lg-line {
+  color: var(--t2);
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.trace-list {
+  margin: 8px 0 0;
+  padding: 8px 0 0;
+  border-top: 1px dashed var(--line);
+  list-style: none;
+}
+
+.trace-list li {
+  display: flex;
+  gap: 10px;
+  padding: 3px 0;
+  color: var(--t3);
+  font-size: 11.5px;
+}
+
+.progress-item {
+  display: flex;
+  gap: 10px;
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--line-2);
+}
+
+.pg-dot {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--brand);
+}
+
+.pg-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--t2);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pg-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 </style>
